@@ -1,4 +1,5 @@
 from telegram import BotCommand, InlineKeyboardButton, InlineKeyboardMarkup, ReplyKeyboardMarkup, Update
+from telegram.error import TelegramError
 from telegram.ext import (
     Application,
     CommandHandler,
@@ -9,10 +10,10 @@ from telegram.ext import (
     filters,
 )
 
+import copy
 import logging
 import os
 from urllib.parse import urlparse
-import copy
 
 TOKEN = os.getenv("BOT_TOKEN", "")
 PERSISTENCE_FILE = "wayne_store_data.pkl"
@@ -23,8 +24,20 @@ logging.basicConfig(
 )
 logger = logging.getLogger(__name__)
 
-ASK_POST_CONTENT, ASK_BUTTON_TEXT, ASK_BUTTON_URL, ASK_REMOVE_BUTTON, ASK_EDIT_BUTTON_SELECT, ASK_EDIT_BUTTON_TEXT, ASK_EDIT_BUTTON_URL, ASK_SAVE_POST_NAME, ASK_OPEN_POST_NAME = range(9)
+(
+    ASK_POST_CONTENT,
+    ASK_BUTTON_TEXT,
+    ASK_BUTTON_URL,
+    ASK_REMOVE_BUTTON,
+    ASK_EDIT_BUTTON_SELECT,
+    ASK_EDIT_BUTTON_TEXT,
+    ASK_EDIT_BUTTON_URL,
+    ASK_SAVE_POST_NAME,
+    ASK_OPEN_POST_NAME,
+    ASK_PUBLISH_TARGET,
+) = range(10)
 
+MAX_BUTTONS_PER_ROW = 5
 
 MENU_KEYBOARD = ReplyKeyboardMarkup(
     [
@@ -32,15 +45,13 @@ MENU_KEYBOARD = ReplyKeyboardMarkup(
         ["Preview", "+ button"],
         ["New Row", "Get Buttons"],
         ["Remove Button", "Edit Button"],
-        ["Edit Content"],
+        ["Edit Content", "Publish Post"],
         ["/clear", "/cancel"],
         ["Done"],
     ],
     resize_keyboard=True,
 )
 
-
-# Prevent menu button texts from being saved as post content
 MENU_BUTTON_TEXTS = {
     "Create Post",
     "Open Post",
@@ -50,14 +61,12 @@ MENU_BUTTON_TEXTS = {
     "Remove Button",
     "Edit Button",
     "Edit Content",
+    "Publish Post",
     "Get Buttons",
     "Done",
     "/clear",
     "/cancel",
 }
-
-# Maximum buttons allowed in one row
-MAX_BUTTONS_PER_ROW = 5
 
 START_MESSAGE = """မင်္ဂလာပါ။🌻
 
@@ -78,18 +87,13 @@ HELP_MESSAGE = """Price List များ ပြုလုပ်ရန် အသ�
 📌 တစ်တန်းလျှင် Button အများဆုံး 5 ခု ထည့်နိုင်ပါတယ်
 📌 Remove Button / Edit Button တွင် Row,Column (ဥပမာ 1,2) ဖြင့် ရွေးနိုင်ပါတယ်
 📌 Done ကိုနှိပ်ပြီး Post Name ပေး၍ Save လုပ်ပါ
-📌 Open Post ကိုနှိပ်ပြီး Save ထားသော Post Name ဖြင့် ပြန်ခေါ်ကာ Edit လုပ်နိုင်ပါတယ်။"""
+📌 Open Post ကိုနှိပ်ပြီး Save ထားသော Post Name ဖြင့် ပြန်ခေါ်ကာ Edit လုပ်နိုင်ပါတယ်။
+📌 Publish Post ကိုနှိပ်ပြီး Channel Link၊ Group Link၊ @username သို့မဟုတ် Chat ID ဖြင့် တိုက်ရိုက်ပို့နိုင်ပါတယ်။
+📌 Channel တွင်ပို့လျှင် Channel Name ဖြင့်ပြပါမည်။ Group တွင်ပို့လျှင် Telegram သဘောသဘာဝအရ Bot Name ကို ဖျောက်မရပါ။"""
 
 
-
-
-def get_edit_button_index(context: ContextTypes.DEFAULT_TYPE):
-    return context.user_data.get("edit_button_index")
-
-
-def is_valid_url(value: str) -> bool:
-    parsed = urlparse(value)
-    return parsed.scheme in {"http", "https"} and bool(parsed.netloc)
+def get_saved_posts(context: ContextTypes.DEFAULT_TYPE) -> dict:
+    return context.user_data.setdefault("saved_posts", {})
 
 
 def get_button_rows(context: ContextTypes.DEFAULT_TYPE) -> list:
@@ -100,33 +104,51 @@ def get_buttons(context: ContextTypes.DEFAULT_TYPE) -> list:
     return [button for row in get_button_rows(context) for button in row]
 
 
-def find_button_position(button_rows: list, flat_index: int):
-    current_index = 0
-    for row_index, row in enumerate(button_rows):
-        for column_index, _button in enumerate(row):
-            if current_index == flat_index:
-                return row_index, column_index
-            current_index += 1
-    return None, None
-
-
-def build_buttons_grid_text(button_rows: list) -> str:
-    lines = []
-    for row_index, row in enumerate(button_rows, start=1):
-        if not row:
-            continue
-        lines.append(f"Row {row_index}:")
-        for column_index, button in enumerate(row, start=1):
-            lines.append(f"  {row_index},{column_index} - {button['text']} -> {button['url']}")
-    return "\n".join(lines)
-
-
-def get_saved_posts(context: ContextTypes.DEFAULT_TYPE) -> dict:
-    return context.user_data.setdefault("saved_posts", {})
+def get_edit_button_index(context: ContextTypes.DEFAULT_TYPE):
+    return context.user_data.get("edit_button_index")
 
 
 def normalize_post_name(name: str) -> str:
     return name.strip()
+
+
+def is_valid_url(value: str) -> bool:
+    parsed = urlparse(value)
+    return parsed.scheme in {"http", "https"} and bool(parsed.netloc)
+
+
+def normalize_target_chat(value: str) -> str:
+    raw_value = value.strip()
+    if not raw_value:
+        return ""
+
+    if raw_value.startswith("@"):
+        return raw_value
+
+    if raw_value.startswith("-100") and raw_value[1:].isdigit():
+        return raw_value
+
+    parsed = urlparse(raw_value if "://" in raw_value else f"https://{raw_value}")
+    if parsed.netloc in {"t.me", "www.t.me", "telegram.me", "www.telegram.me"}:
+        path_parts = [part for part in parsed.path.split("/") if part]
+        if path_parts:
+            first_part = path_parts[0]
+            if first_part.startswith("+"):
+                return ""
+            return f"@{first_part}"
+
+    return raw_value
+
+
+def is_valid_target_chat(value: str) -> bool:
+    if not value:
+        return False
+    if value.startswith("@") and len(value) > 1:
+        return True
+    if value.startswith("-100") and value[1:].isdigit():
+        return True
+    return False
+
 
 def get_active_post_content(context: ContextTypes.DEFAULT_TYPE):
     post_content = context.user_data.get("post_content")
@@ -157,6 +179,7 @@ def load_saved_post_into_current(context: ContextTypes.DEFAULT_TYPE, saved_post:
         "button_rows": copy.deepcopy(context.user_data["button_rows"]),
     }
 
+
 def build_inline_keyboard(button_rows: list):
     if not button_rows:
         return None
@@ -175,9 +198,33 @@ def build_inline_keyboard(button_rows: list):
     return InlineKeyboardMarkup(keyboard)
 
 
+def build_buttons_grid_text(button_rows: list) -> str:
+    lines = []
+    for row_index, row in enumerate(button_rows, start=1):
+        if not row:
+            continue
+        lines.append(f"Row {row_index}:")
+        for column_index, button in enumerate(row, start=1):
+            lines.append(f"  {row_index},{column_index} - {button['text']} -> {button['url']}")
+    return "\n".join(lines)
+
+
+def find_button_position(button_rows: list, flat_index: int):
+    current_index = 0
+    for row_index, row in enumerate(button_rows):
+        for column_index, _button in enumerate(row):
+            if current_index == flat_index:
+                return row_index, column_index
+            current_index += 1
+    return None, None
+
+
 async def send_saved_post(update: Update, context: ContextTypes.DEFAULT_TYPE, title: str):
     message = update.message
     post_content = get_active_post_content(context)
+    if not message:
+        return
+
     if not post_content:
         await message.reply_text(
             "Post Content မရှိသေးပါ။ Create Post ကိုအရင်နှိပ်ပြီး Content ပို့ပါ။",
@@ -188,34 +235,73 @@ async def send_saved_post(update: Update, context: ContextTypes.DEFAULT_TYPE, ti
     await message.reply_text(title, reply_markup=MENU_KEYBOARD)
     reply_markup = build_inline_keyboard(get_button_rows(context))
 
+    source_chat_id = post_content.get("source_chat_id")
+    source_message_id = post_content.get("source_message_id")
+    if source_chat_id and source_message_id:
+        try:
+            await context.bot.copy_message(
+                chat_id=message.chat_id,
+                from_chat_id=source_chat_id,
+                message_id=source_message_id,
+                reply_markup=reply_markup,
+            )
+            return
+        except Exception:
+            logger.exception("Failed to copy original message, falling back to rebuilt content")
+
     if post_content["type"] == "text":
-        await message.reply_text(
-            post_content["text"],
-            reply_markup=reply_markup,
-            disable_web_page_preview=True,
-        )
+        try:
+            await message.reply_text(
+                post_content["text"],
+                entities=post_content.get("entities") or None,
+                reply_markup=reply_markup,
+                disable_web_page_preview=True,
+            )
+        except Exception:
+            logger.exception("Failed to send text with entities, falling back to plain text")
+            await message.reply_text(
+                post_content["text"],
+                reply_markup=reply_markup,
+                disable_web_page_preview=True,
+            )
         return
 
     if post_content["type"] == "photo":
-        await message.reply_photo(
-            photo=post_content["file_id"],
-            caption=post_content.get("caption", "") or None,
-            reply_markup=reply_markup,
-        )
+        try:
+            await message.reply_photo(
+                photo=post_content["file_id"],
+                caption=post_content.get("caption", "") or None,
+                caption_entities=post_content.get("caption_entities") or None,
+                reply_markup=reply_markup,
+            )
+        except Exception:
+            logger.exception("Failed to send photo with caption entities, falling back to plain caption")
+            await message.reply_photo(
+                photo=post_content["file_id"],
+                caption=post_content.get("caption", "") or None,
+                reply_markup=reply_markup,
+            )
         return
 
     if post_content["type"] == "video":
-        await message.reply_video(
-            video=post_content["file_id"],
-            caption=post_content.get("caption", "") or None,
-            reply_markup=reply_markup,
-        )
-
+        try:
+            await message.reply_video(
+                video=post_content["file_id"],
+                caption=post_content.get("caption", "") or None,
+                caption_entities=post_content.get("caption_entities") or None,
+                reply_markup=reply_markup,
+            )
+        except Exception:
+            logger.exception("Failed to send video with caption entities, falling back to plain caption")
+            await message.reply_video(
+                video=post_content["file_id"],
+                caption=post_content.get("caption", "") or None,
+                reply_markup=reply_markup,
+            )
 
 
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await update.message.reply_text(START_MESSAGE, reply_markup=MENU_KEYBOARD)
-
 
 
 async def help_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -244,6 +330,13 @@ async def create_post(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 
 async def edit_content(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not get_active_post_content(context):
+        await update.message.reply_text(
+            "Post Content မရှိသေးပါ။ Create Post ကို အရင်နှိပ်ပါ။",
+            reply_markup=MENU_KEYBOARD,
+        )
+        return ConversationHandler.END
+
     context.user_data.pop("pending_button_text", None)
     await update.message.reply_text(
         "အသစ်ပြောင်းမည့် Post Content ကိုပို့ပါ။\n\nText / Photo / Video / Media + Caption ပို့နိုင်ပါတယ်။",
@@ -325,6 +418,9 @@ async def save_open_post_name(update: Update, context: ContextTypes.DEFAULT_TYPE
     if post_name == "New Row":
         return await new_row(update, context)
 
+    if post_name == "Publish Post":
+        return await publish_post(update, context)
+
     saved_posts = get_saved_posts(context)
     saved_post = saved_posts.get(post_name)
     if not saved_post:
@@ -346,35 +442,49 @@ async def save_open_post_name(update: Update, context: ContextTypes.DEFAULT_TYPE
 
 async def save_post_content(update: Update, context: ContextTypes.DEFAULT_TYPE):
     message = update.message
-    if message and message.text and message.text.strip() in MENU_BUTTON_TEXTS:
+    if not message:
+        return ASK_POST_CONTENT
+
+    if message.text and message.text.strip() in MENU_BUTTON_TEXTS:
         await message.reply_text(
             "Post အတွက် Text သို့မဟုတ် Media ပေးပို့ပါ။\n\nဥပမာ :\n1. Text 📝\n2. Media🌠\n3. Text 📝 + Media 🌠",
             reply_markup=MENU_KEYBOARD,
         )
         return ASK_POST_CONTENT
+
     if message.photo:
         context.user_data["post_content"] = {
             "type": "photo",
             "file_id": message.photo[-1].file_id,
             "caption": message.caption or "",
+            "caption_entities": copy.deepcopy(message.caption_entities or []),
+            "source_chat_id": message.chat_id,
+            "source_message_id": message.message_id,
         }
     elif message.video:
         context.user_data["post_content"] = {
             "type": "video",
             "file_id": message.video.file_id,
             "caption": message.caption or "",
+            "caption_entities": copy.deepcopy(message.caption_entities or []),
+            "source_chat_id": message.chat_id,
+            "source_message_id": message.message_id,
         }
-    elif message.text:
+    elif message.text is not None:
         context.user_data["post_content"] = {
             "type": "text",
-            "text": message.text.strip(),
+            "text": message.text,
+            "entities": copy.deepcopy(message.entities or []),
+            "source_chat_id": message.chat_id,
+            "source_message_id": message.message_id,
         }
     else:
         await message.reply_text(
-            "Unsupported content type. Please send text, photo, or video.",
+            "Text၊ Photo သို့မဟုတ် Video ကိုပို့ပါ။ Premium Emoji ပါသော Text လည်း ပို့နိုင်ပါတယ်။",
             reply_markup=MENU_KEYBOARD,
         )
         return ASK_POST_CONTENT
+
     sync_confirmed_post(context)
     await message.reply_text(
         "Content ကို သိမ်းဆည်းပြီးပါပြီ။ ယခု + button ကိုနှိပ်ပြီး Button ထည့်နိုင်ပါတယ်။",
@@ -411,7 +521,7 @@ async def create_button(update: Update, context: ContextTypes.DEFAULT_TYPE):
 async def save_button_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
     message = update.message
     if not message or not message.text:
-        await message.reply_text(
+        await update.message.reply_text(
             "Button Name မမှန်ပါ။ စာသားဖြင့်သာ ပို့ပါ။",
             reply_markup=MENU_KEYBOARD,
         )
@@ -436,7 +546,7 @@ async def save_button_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
 async def save_button_url(update: Update, context: ContextTypes.DEFAULT_TYPE):
     message = update.message
     if not message or not message.text:
-        await message.reply_text(
+        await update.message.reply_text(
             "Valid ဖြစ်သော Link ပို့ပါ။\n\nhttp:// (သို့) https:// ဖြင့် စသော Link များဖြစ်ရမည်။",
             reply_markup=MENU_KEYBOARD,
         )
@@ -755,6 +865,106 @@ async def get_buttons_list(update: Update, context: ContextTypes.DEFAULT_TYPE):
     )
 
 
+async def publish_post(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    post_content = get_active_post_content(context)
+    if not post_content:
+        await update.message.reply_text(
+            "Publish လုပ်မည့် Post Content မရှိသေးပါ။ Create Post ကို အရင်နှိပ်ပါ။",
+            reply_markup=MENU_KEYBOARD,
+        )
+        return ConversationHandler.END
+
+    await update.message.reply_text(
+        "တင်မည့် Channel Link၊ Group Link၊ Username သို့မဟုတ် Chat ID ကိုပို့ပါ။\n\nဥပမာ :\n\n📌@acttarro\n📌https://t.me/acttarro\n📌5334246073",
+        reply_markup=MENU_KEYBOARD,
+        disable_web_page_preview=True,
+    )
+    return ASK_PUBLISH_TARGET
+
+
+async def save_publish_target(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    message = update.message
+    if not message or not message.text:
+        await update.message.reply_text(
+            "Channel Link၊ Group Link၊ @username သို့မဟုတ် Chat ID ကို စာသားဖြင့်ပို့ပါ။",
+            reply_markup=MENU_KEYBOARD,
+        )
+        return ASK_PUBLISH_TARGET
+
+    post_content = get_active_post_content(context)
+    if not post_content:
+        await update.message.reply_text(
+            "Publish လုပ်မည့် Post Content မရှိသေးပါ။ Create Post ကို အရင်နှိပ်ပါ။",
+            reply_markup=MENU_KEYBOARD,
+        )
+        return ConversationHandler.END
+
+    target_chat = normalize_target_chat(message.text)
+    if not is_valid_target_chat(target_chat):
+        await update.message.reply_text(
+            "မှန်ကန်သော Channel Link၊ Group Link၊ @username သို့မဟုတ် Chat ID ကိုပို့ပါ။\n\nဥပမာ :\n@wayneprices\nhttps://t.me/wayneprices\n-1001234567890\n\nသတိပြုရန် - Private invite link (ဥပမာ https://t.me/+xxxx) များကို တိုက်ရိုက်အသုံးမပြုနိုင်ပါ။",
+            reply_markup=MENU_KEYBOARD,
+            disable_web_page_preview=True,
+        )
+        return ASK_PUBLISH_TARGET
+
+    reply_markup = build_inline_keyboard(get_button_rows(context))
+    source_chat_id = post_content.get("source_chat_id")
+    source_message_id = post_content.get("source_message_id")
+
+    try:
+        if source_chat_id and source_message_id:
+            await context.bot.copy_message(
+                chat_id=target_chat,
+                from_chat_id=source_chat_id,
+                message_id=source_message_id,
+                reply_markup=reply_markup,
+            )
+        elif post_content["type"] == "text":
+            await context.bot.send_message(
+                chat_id=target_chat,
+                text=post_content["text"],
+                entities=post_content.get("entities") or None,
+                reply_markup=reply_markup,
+                disable_web_page_preview=True,
+            )
+        elif post_content["type"] == "photo":
+            await context.bot.send_photo(
+                chat_id=target_chat,
+                photo=post_content["file_id"],
+                caption=post_content.get("caption", "") or None,
+                caption_entities=post_content.get("caption_entities") or None,
+                reply_markup=reply_markup,
+            )
+        elif post_content["type"] == "video":
+            await context.bot.send_video(
+                chat_id=target_chat,
+                video=post_content["file_id"],
+                caption=post_content.get("caption", "") or None,
+                caption_entities=post_content.get("caption_entities") or None,
+                reply_markup=reply_markup,
+            )
+        else:
+            await update.message.reply_text(
+                "Publish မလုပ်နိုင်သော Content Type ဖြစ်နေပါတယ်။",
+                reply_markup=MENU_KEYBOARD,
+            )
+            return ConversationHandler.END
+    except TelegramError:
+        logger.exception("Failed to publish post")
+        await update.message.reply_text(
+            "Post ကို မပို့နိုင်ပါ။ Bot ကို target Channel/Group တွင် admin/member အဖြစ်ထည့်ထားကြောင်းနှင့် Link/Username/Chat ID မှန်ကန်ကြောင်း စစ်ပါ။\n\nမှတ်ချက် - Group တွင်ပို့ပါက Bot Name ကို Telegram က ပြပါမည်။",
+            reply_markup=MENU_KEYBOARD,
+        )
+        return ConversationHandler.END
+
+    await update.message.reply_text(
+        f"Post ကို {target_chat} သို့ အောင်မြင်စွာ ပို့ပြီးပါပြီ။\n\nမှတ်ချက် - Group တွင်ပို့လျှင် Bot Name ပြမည်ဖြစ်ပြီး Channel တွင်ပို့လျှင် Channel Name ဖြင့်ပြပါမည်။",
+        reply_markup=MENU_KEYBOARD,
+    )
+    return ConversationHandler.END
+
+
 async def done(update: Update, context: ContextTypes.DEFAULT_TYPE):
     post_content = get_active_post_content(context)
     if not post_content:
@@ -801,6 +1011,9 @@ async def save_post_name(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     if post_name == "New Row":
         return await new_row(update, context)
+
+    if post_name == "Publish Post":
+        return await publish_post(update, context)
 
     post_content = get_active_post_content(context)
     if not post_content:
@@ -854,6 +1067,7 @@ async def post_init(application: Application) -> None:
         ]
     )
 
+
 def main():
     if not TOKEN:
         raise RuntimeError("BOT_TOKEN is not set.")
@@ -881,13 +1095,12 @@ def main():
     )
 
     open_post_handler = ConversationHandler(
-        entry_points=[
-            MessageHandler(filters.Regex(r"^Open Post$") & ~filters.COMMAND, open_post),
-        ],
+        entry_points=[MessageHandler(filters.Regex(r"^Open Post$") & ~filters.COMMAND, open_post)],
         states={
             ASK_OPEN_POST_NAME: [
                 MessageHandler(filters.Regex(r"^\+ button$") & ~filters.COMMAND, create_button),
                 MessageHandler(filters.Regex(r"^New Row$") & ~filters.COMMAND, new_row),
+                MessageHandler(filters.Regex(r"^Publish Post$") & ~filters.COMMAND, publish_post),
                 MessageHandler(filters.Regex(r"^Preview$") & ~filters.COMMAND, preview),
                 MessageHandler(filters.Regex(r"^Open Post$") & ~filters.COMMAND, open_post),
                 MessageHandler(filters.TEXT & ~filters.COMMAND, save_open_post_name),
@@ -902,9 +1115,7 @@ def main():
     )
 
     button_builder_handler = ConversationHandler(
-        entry_points=[
-            MessageHandler(filters.Regex(r"^\+ button$") & ~filters.COMMAND, create_button),
-        ],
+        entry_points=[MessageHandler(filters.Regex(r"^\+ button$") & ~filters.COMMAND, create_button)],
         states={
             ASK_BUTTON_TEXT: [MessageHandler(filters.TEXT & ~filters.COMMAND, save_button_text)],
             ASK_BUTTON_URL: [MessageHandler(filters.TEXT & ~filters.COMMAND, save_button_url)],
@@ -916,9 +1127,7 @@ def main():
     )
 
     remove_button_handler = ConversationHandler(
-        entry_points=[
-            MessageHandler(filters.Regex(r"^Remove Button$") & ~filters.COMMAND, remove_button),
-        ],
+        entry_points=[MessageHandler(filters.Regex(r"^Remove Button$") & ~filters.COMMAND, remove_button)],
         states={
             ASK_REMOVE_BUTTON: [MessageHandler(filters.TEXT & ~filters.COMMAND, save_remove_button)],
         },
@@ -929,9 +1138,7 @@ def main():
     )
 
     edit_button_handler = ConversationHandler(
-        entry_points=[
-            MessageHandler(filters.Regex(r"^Edit Button$") & ~filters.COMMAND, edit_button),
-        ],
+        entry_points=[MessageHandler(filters.Regex(r"^Edit Button$") & ~filters.COMMAND, edit_button)],
         states={
             ASK_EDIT_BUTTON_SELECT: [MessageHandler(filters.TEXT & ~filters.COMMAND, save_edit_button_select)],
             ASK_EDIT_BUTTON_TEXT: [MessageHandler(filters.TEXT & ~filters.COMMAND, save_edit_button_text)],
@@ -944,13 +1151,12 @@ def main():
     )
 
     save_post_name_handler = ConversationHandler(
-        entry_points=[
-            MessageHandler(filters.Regex(r"^Done$") & ~filters.COMMAND, done),
-        ],
+        entry_points=[MessageHandler(filters.Regex(r"^Done$") & ~filters.COMMAND, done)],
         states={
             ASK_SAVE_POST_NAME: [
                 MessageHandler(filters.Regex(r"^\+ button$") & ~filters.COMMAND, create_button),
                 MessageHandler(filters.Regex(r"^New Row$") & ~filters.COMMAND, new_row),
+                MessageHandler(filters.Regex(r"^Publish Post$") & ~filters.COMMAND, publish_post),
                 MessageHandler(filters.Regex(r"^Preview$") & ~filters.COMMAND, preview),
                 MessageHandler(filters.Regex(r"^Open Post$") & ~filters.COMMAND, open_post),
                 MessageHandler(filters.TEXT & ~filters.COMMAND, save_post_name),
@@ -964,12 +1170,26 @@ def main():
         allow_reentry=True,
     )
 
+    publish_post_handler = ConversationHandler(
+        entry_points=[
+            MessageHandler(filters.Regex(r"^Publish Post$") & ~filters.COMMAND, publish_post),
+        ],
+        states={
+            ASK_PUBLISH_TARGET: [MessageHandler(filters.TEXT & ~filters.COMMAND, save_publish_target)],
+        },
+        fallbacks=[CommandHandler("cancel", cancel)],
+        name="publish_post_handler",
+        persistent=True,
+        allow_reentry=True,
+    )
+
     app.add_handler(post_content_handler)
     app.add_handler(open_post_handler)
     app.add_handler(button_builder_handler)
     app.add_handler(remove_button_handler)
     app.add_handler(edit_button_handler)
     app.add_handler(save_post_name_handler)
+    app.add_handler(publish_post_handler)
     app.add_handler(CommandHandler("start", start))
     app.add_handler(CommandHandler("help", help_command))
     app.add_handler(CommandHandler("support", support_command))
@@ -978,6 +1198,7 @@ def main():
     app.add_handler(MessageHandler(filters.Regex(r"^Preview$") & ~filters.COMMAND, preview))
     app.add_handler(MessageHandler(filters.Regex(r"^Get Buttons$") & ~filters.COMMAND, get_buttons_list))
     app.add_handler(MessageHandler(filters.Regex(r"^New Row$") & ~filters.COMMAND, new_row))
+    app.add_handler(MessageHandler(filters.Regex(r"^Publish Post$") & ~filters.COMMAND, publish_post))
     app.add_error_handler(error_handler)
 
     print("Bot is running...")
